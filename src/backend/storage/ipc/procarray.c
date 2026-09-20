@@ -58,6 +58,7 @@
 #include "pgstat.h"
 #include "postmaster/bgworker.h"
 #include "port/pg_lfind.h"
+#include "replication/slot.h"
 #include "storage/proc.h"
 #include "storage/procarray.h"
 #include "storage/procsignal.h"
@@ -270,6 +271,33 @@ typedef enum GlobalVisHorizonKind
 	VISHORIZON_DATA,
 	VISHORIZON_TEMP,
 } GlobalVisHorizonKind;
+
+/*
+ * Candidates for what holds back the horizons, collected by
+ * ComputeXidHorizons() when its caller asks for them.
+ *
+ * ComputeXidHorizons() folds each proc's xid and xmin into one value, which
+ * loses whether the proc owns the horizon or merely has a snapshot at it.
+ * So the oldest xid and the oldest xmin are tracked separately, for the two
+ * sets of procs ComputeXidHorizons() considers: all procs for the shared
+ * horizon, and those passing ProcAffectsDataHorizon() for the data and
+ * catalog horizons.  Which of them, if any, is the blocker can only be told
+ * once the horizon is final, see ResolveXidHorizonBlocker().
+ */
+typedef struct XidHorizonCandidate
+{
+	TransactionId xid;			/* the proc's xid or xmin */
+	XidHorizonBlockerType type;
+	int			pid;
+} XidHorizonCandidate;
+
+typedef struct XidHorizonCandidates
+{
+	XidHorizonCandidate shared_owner;	/* oldest xid, all procs */
+	XidHorizonCandidate shared_holder;	/* oldest xmin, all procs */
+	XidHorizonCandidate data_owner; /* oldest xid, data horizon procs */
+	XidHorizonCandidate data_holder;	/* oldest xmin, data horizon procs */
+} XidHorizonCandidates;
 
 /*
  * Reason codes for KnownAssignedXidsCompress().
@@ -1615,6 +1643,91 @@ TransactionIdIsInProgress(TransactionId xid)
 
 
 /*
+ * Decide whether a proc's xmin/xid must be included when computing the
+ * horizon for non-shared relations (the data horizon, from which the catalog
+ * horizon is derived), rather than only the shared horizon.
+ *
+ * Normally sessions in other databases are ignored for anything but the
+ * shared horizon.
+ *
+ * However, include them when MyDatabaseId is not (yet) set.  A backend in
+ * the process of starting up must not compute a "too aggressive" horizon,
+ * otherwise we could end up using it to prune still-needed data away.  If
+ * the current backend never connects to a database this is harmless, because
+ * data_oldest_nonremovable will never be utilized.
+ *
+ * Also, sessions marked with PROC_AFFECTS_ALL_HORIZONS should always be
+ * included.  (This flag is used for hot standby feedback, which can't be
+ * tied to a specific database.)
+ *
+ * Also, while in recovery we cannot compute an accurate per-database
+ * horizon, as all xids are managed via the KnownAssignedXids machinery.
+ *
+ * The filter lives in this helper so that the horizon computation and the
+ * blocker candidates collected alongside it cannot drift apart.
+ */
+static inline bool
+ProcAffectsDataHorizon(PGPROC *proc, int8 statusFlags, bool in_recovery)
+{
+	return proc->databaseId == MyDatabaseId ||
+		MyDatabaseId == InvalidOid ||
+		(statusFlags & PROC_AFFECTS_ALL_HORIZONS) ||
+		in_recovery;
+}
+
+/*
+ * Remember xid as a candidate in *c if it is older than the one there.
+ */
+static inline void
+TrackXidHorizonCandidate(XidHorizonCandidate *c, TransactionId xid,
+						 XidHorizonBlockerType type, int pid)
+{
+	if (TransactionIdIsValid(xid) &&
+		(!TransactionIdIsValid(c->xid) || TransactionIdPrecedes(xid, c->xid)))
+	{
+		c->xid = xid;
+		c->type = type;
+		c->pid = pid;
+	}
+}
+
+/*
+ * Collect a proc's xid and xmin as blocker candidates, for the proc sets
+ * ComputeXidHorizons() uses for the shared and the data horizons.
+ */
+static void
+TrackXidHorizonCandidates(XidHorizonCandidates *cand, PGPROC *proc,
+						  int8 statusFlags, TransactionId xid,
+						  TransactionId xmin, bool in_recovery)
+{
+	XidHorizonBlockerType owner_type;
+	XidHorizonBlockerType holder_type;
+
+	/* Reporting the caller to itself would be no help, so skip it */
+	if (proc == MyProc)
+		return;
+
+	/* Same procs as ComputeXidHorizons() skips for these horizons */
+	if (statusFlags & (PROC_IN_VACUUM | PROC_IN_LOGICAL_DECODING))
+		return;
+
+	/* A proc with no pid is a prepared transaction */
+	owner_type = (proc->pid == 0) ? XHB_PREPARED_TRANSACTION : XHB_TRANSACTION;
+	holder_type = (statusFlags & PROC_AFFECTS_ALL_HORIZONS) ?
+		XHB_HOT_STANDBY_FEEDBACK : XHB_XMIN_TRANSACTION;
+
+	TrackXidHorizonCandidate(&cand->shared_owner, xid, owner_type, proc->pid);
+	TrackXidHorizonCandidate(&cand->shared_holder, xmin, holder_type, proc->pid);
+
+	if (ProcAffectsDataHorizon(proc, statusFlags, in_recovery))
+	{
+		TrackXidHorizonCandidate(&cand->data_owner, xid, owner_type, proc->pid);
+		TrackXidHorizonCandidate(&cand->data_holder, xmin, holder_type,
+								 proc->pid);
+	}
+}
+
+/*
  * Determine XID horizons.
  *
  * This is used by wrapper functions like GetOldestNonRemovableTransactionId()
@@ -1669,9 +1782,13 @@ TransactionIdIsInProgress(TransactionId xid)
  * heap vacuum's call to heap_page_prune_and_freeze() uses a more conservative
  * horizon than later when deciding which tuples can be removed - which the
  * code doesn't expect (breaking HOT).
+ *
+ * If cand is not NULL, also collect what could be holding back the horizons
+ * into *cand.  This does not affect the computed horizons.
  */
 static void
-ComputeXidHorizons(ComputeXidHorizonsResult *h)
+ComputeXidHorizons(ComputeXidHorizonsResult *h,
+				   XidHorizonCandidates *cand)
 {
 	ProcArrayStruct *arrayP = procArray;
 	TransactionId kaxmin;
@@ -1680,6 +1797,9 @@ ComputeXidHorizons(ComputeXidHorizonsResult *h)
 
 	/* inferred after ProcArrayLock is released */
 	h->catalog_oldest_nonremovable = InvalidTransactionId;
+
+	if (cand != NULL)
+		memset(cand, 0, sizeof(XidHorizonCandidates));
 
 	LWLockAcquire(ProcArrayLock, LW_SHARED);
 
@@ -1740,6 +1860,11 @@ ComputeXidHorizons(ComputeXidHorizonsResult *h)
 		xid = UINT32_ACCESS_ONCE(other_xids[index]);
 		xmin = UINT32_ACCESS_ONCE(proc->xmin);
 
+		/* Must come before xid and xmin are folded together below */
+		if (unlikely(cand != NULL))
+			TrackXidHorizonCandidates(cand, proc, statusFlags, xid, xmin,
+									  in_recovery);
+
 		/*
 		 * Consider both the transaction's Xmin, and its Xid.
 		 *
@@ -1775,28 +1900,10 @@ ComputeXidHorizons(ComputeXidHorizonsResult *h)
 			TransactionIdOlder(h->shared_oldest_nonremovable, xmin);
 
 		/*
-		 * Normally sessions in other databases are ignored for anything but
-		 * the shared horizon.
-		 *
-		 * However, include them when MyDatabaseId is not (yet) set.  A
-		 * backend in the process of starting up must not compute a "too
-		 * aggressive" horizon, otherwise we could end up using it to prune
-		 * still-needed data away.  If the current backend never connects to a
-		 * database this is harmless, because data_oldest_nonremovable will
-		 * never be utilized.
-		 *
-		 * Also, sessions marked with PROC_AFFECTS_ALL_HORIZONS should always
-		 * be included.  (This flag is used for hot standby feedback, which
-		 * can't be tied to a specific database.)
-		 *
-		 * Also, while in recovery we cannot compute an accurate per-database
-		 * horizon, as all xids are managed via the KnownAssignedXids
-		 * machinery.
+		 * Sessions in other databases are normally ignored for the data
+		 * horizon; see ProcAffectsDataHorizon() for the exceptions.
 		 */
-		if (proc->databaseId == MyDatabaseId ||
-			MyDatabaseId == InvalidOid ||
-			(statusFlags & PROC_AFFECTS_ALL_HORIZONS) ||
-			in_recovery)
+		if (ProcAffectsDataHorizon(proc, statusFlags, in_recovery))
 		{
 			h->data_oldest_nonremovable =
 				TransactionIdOlder(h->data_oldest_nonremovable, xmin);
@@ -1930,6 +2037,136 @@ GlobalVisHorizonKindForRel(Relation rel)
 }
 
 /*
+ * Find the name of a replication slot whose xmin, or whose catalog_xmin if
+ * include_catalog is true, equals horizon.
+ *
+ * ComputeXidHorizons() only sees the aggregate of all slots' xmins, so the
+ * slot is looked up here.  The slot may have been dropped or have advanced
+ * since the aggregate was computed, in which case nothing is found.
+ */
+static bool
+FindXidHorizonSlot(TransactionId horizon, bool include_catalog, char *name)
+{
+	int			max_slots = max_replication_slots + max_repack_replication_slots;
+	bool		found = false;
+
+	LWLockAcquire(ReplicationSlotControlLock, LW_SHARED);
+
+	for (int i = 0; i < max_slots && !found; i++)
+	{
+		ReplicationSlot *s = &ReplicationSlotCtl->replication_slots[i];
+		TransactionId slot_xmin;
+		TransactionId slot_catalog_xmin;
+		ReplicationSlotInvalidationCause invalidated;
+
+		if (!s->in_use)
+			continue;
+
+		/*
+		 * Compare against the effective values, which are what
+		 * ReplicationSlotsComputeRequiredXmin() aggregates.
+		 */
+		SpinLockAcquire(&s->mutex);
+		slot_xmin = s->effective_xmin;
+		slot_catalog_xmin = s->effective_catalog_xmin;
+		invalidated = s->data.invalidated;
+		SpinLockRelease(&s->mutex);
+
+		if (invalidated != RS_INVAL_NONE)
+			continue;
+
+		if (TransactionIdEquals(slot_xmin, horizon) ||
+			(include_catalog && TransactionIdEquals(slot_catalog_xmin, horizon)))
+		{
+			/*
+			 * The name of an existing slot never changes, so holding
+			 * ReplicationSlotControlLock is enough to copy it.
+			 */
+			strlcpy(name, NameStr(s->data.name), NAMEDATALEN);
+			found = true;
+		}
+	}
+
+	LWLockRelease(ReplicationSlotControlLock);
+
+	return found;
+}
+
+/*
+ * Tell which of the candidates collected by ComputeXidHorizons() holds back
+ * the horizon of the given kind, now that it is final.
+ *
+ * A proc whose xid is the horizon is preferred over one whose snapshot is at
+ * the horizon, because the latter is merely held back by the former.  Since
+ * xids are unique, at most one proc can own the horizon, so the result does
+ * not depend on the order the procs were scanned in.
+ */
+static bool
+ResolveXidHorizonBlocker(const ComputeXidHorizonsResult *h,
+						 const XidHorizonCandidates *cand,
+						 GlobalVisHorizonKind kind, XidHorizonBlocker *blocker)
+{
+	TransactionId horizon;
+	const XidHorizonCandidate *owner;
+	const XidHorizonCandidate *holder;
+	const XidHorizonCandidate *found = NULL;
+
+	switch (kind)
+	{
+		case VISHORIZON_SHARED:
+			horizon = h->shared_oldest_nonremovable;
+			owner = &cand->shared_owner;
+			holder = &cand->shared_holder;
+			break;
+		case VISHORIZON_CATALOG:
+			horizon = h->catalog_oldest_nonremovable;
+			owner = &cand->data_owner;
+			holder = &cand->data_holder;
+			break;
+		case VISHORIZON_DATA:
+			horizon = h->data_oldest_nonremovable;
+			owner = &cand->data_owner;
+			holder = &cand->data_holder;
+			break;
+		case VISHORIZON_TEMP:
+		default:
+			/* Only our own backend holds back the temp-table horizon */
+			return false;
+	}
+
+	if (TransactionIdEquals(owner->xid, horizon))
+		found = owner;
+	else if (TransactionIdEquals(holder->xid, horizon))
+		found = holder;
+
+	if (found != NULL)
+	{
+		blocker->type = found->type;
+		blocker->xid = horizon;
+		blocker->pid = found->pid;
+		blocker->name[0] = '\0';
+		return true;
+	}
+
+	/* Otherwise it is the slots, if anything */
+	if (TransactionIdEquals(h->slot_xmin, horizon) ||
+		(kind != VISHORIZON_DATA &&
+		 TransactionIdEquals(h->slot_catalog_xmin, horizon)))
+	{
+		if (FindXidHorizonSlot(horizon, kind != VISHORIZON_DATA,
+							   blocker->name))
+		{
+			blocker->type = XHB_REPLICATION_SLOT;
+			blocker->xid = horizon;
+			blocker->pid = 0;
+			return true;
+		}
+	}
+
+	return false;
+}
+
+/*
  * Return the oldest XID for which deleted tuples must be preserved in the
  * passed table.
  *
@@ -1943,11 +2180,38 @@ GlobalVisHorizonKindForRel(Relation rel)
 TransactionId
 GetOldestNonRemovableTransactionId(Relation rel)
 {
+	return GetOldestNonRemovableTransactionIdExt(rel, NULL);
+}
+
+/*
+ * Like GetOldestNonRemovableTransactionId(), but if blocker is not NULL, also
+ * report in *blocker what held the returned horizon back.  blocker->xid is
+ * set to InvalidTransactionId if that cannot be told.
+ */
+TransactionId
+GetOldestNonRemovableTransactionIdExt(Relation rel, XidHorizonBlocker *blocker)
+{
 	ComputeXidHorizonsResult horizons;
+	XidHorizonCandidates cand;
+	GlobalVisHorizonKind kind;
 
-	ComputeXidHorizons(&horizons);
+	ComputeXidHorizons(&horizons, blocker != NULL ? &cand : NULL);
 
-	switch (GlobalVisHorizonKindForRel(rel))
+	kind = GlobalVisHorizonKindForRel(rel);
+
+	if (blocker != NULL)
+	{
+		blocker->xid = InvalidTransactionId;
+
+		/*
+		 * During recovery the horizon may come from KnownAssignedXids, which
+		 * the candidates do not cover.
+		 */
+		if (!RecoveryInProgress())
+			(void) ResolveXidHorizonBlocker(&horizons, &cand, kind, blocker);
+	}
+
+	switch (kind)
 	{
 		case VISHORIZON_SHARED:
 			return horizons.shared_oldest_nonremovable;
@@ -1974,7 +2238,7 @@ GetOldestTransactionIdConsideredRunning(void)
 {
 	ComputeXidHorizonsResult horizons;
 
-	ComputeXidHorizons(&horizons);
+	ComputeXidHorizons(&horizons, NULL);
 
 	return horizons.oldest_considered_running;
 }
@@ -1987,7 +2251,7 @@ GetReplicationHorizons(TransactionId *xmin, TransactionId *catalog_xmin)
 {
 	ComputeXidHorizonsResult horizons;
 
-	ComputeXidHorizons(&horizons);
+	ComputeXidHorizons(&horizons, NULL);
 
 	/*
 	 * Don't want to use shared_oldest_nonremovable here, as that contains the
@@ -4236,7 +4500,7 @@ GlobalVisUpdate(void)
 	ComputeXidHorizonsResult horizons;
 
 	/* updates the horizons as a side-effect */
-	ComputeXidHorizons(&horizons);
+	ComputeXidHorizons(&horizons, NULL);
 }
 
 /*

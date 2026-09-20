@@ -23,6 +23,7 @@
 #include "catalog/pg_type.h"
 #include "parser/parse_node.h"
 #include "storage/buf.h"
+#include "storage/procarray.h"
 #include "utils/relcache.h"
 
 /*
@@ -285,6 +286,12 @@ struct VacuumCutoffs
 	 */
 	TransactionId OldestXmin;
 	MultiXactId OldestMxact;
+
+	/*
+	 * What held OldestXmin back when it was computed, for reporting.
+	 * OldestXminBlocker.xid is invalid if that could not be told.
+	 */
+	XidHorizonBlocker OldestXminBlocker;
 
 	/*
 	 * FreezeLimit is the Xid below which all Xids are definitely frozen or
