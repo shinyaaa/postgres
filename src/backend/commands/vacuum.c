@@ -35,6 +35,7 @@
 #include "access/tableam.h"
 #include "access/transam.h"
 #include "access/xact.h"
+#include "catalog/catalog.h"
 #include "catalog/namespace.h"
 #include "catalog/pg_database.h"
 #include "catalog/pg_inherits.h"
@@ -132,6 +133,7 @@ static bool vacuum_rel(Oid relid, RangeVar *relation, VacuumParams params,
 static double compute_parallel_delay(void);
 static VacOptValue get_vacoptval_from_boolean(DefElem *def);
 static bool vac_tid_reaped(ItemPointer itemptr, void *state);
+static int	errdetail_lock_blockers(Oid relid, LOCKMODE lmode);
 
 /*
  * GUC check function to ensure GUC value specified is within the allowable
@@ -785,6 +787,35 @@ vacuum_is_permitted_for_relation(Oid relid, Form_pg_class reltuple,
 
 
 /*
+ * errdetail_lock_blockers
+ *
+ * Add an errdetail_log() reporting the processes that prevented us from
+ * locking the relation, if any are still there.
+ */
+static int
+errdetail_lock_blockers(Oid relid, LOCKMODE lmode)
+{
+	LOCKTAG		tag;
+	StringInfoData holders;
+	StringInfoData waiters;
+	int			nholders;
+
+	SET_LOCKTAG_RELATION(tag,
+						 IsSharedRelation(relid) ? InvalidOid : MyDatabaseId,
+						 relid);
+	initStringInfo(&holders);
+	initStringInfo(&waiters);
+	nholders = GetLockBlockers(&tag, lmode, &holders, &waiters);
+
+	if (holders.len == 0 && waiters.len == 0)
+		return 0;
+
+	return errdetail_log_plural("Process holding the lock: %s. Wait queue: %s.",
+								"Processes holding the lock: %s. Wait queue: %s.",
+								nholders, holders.data, waiters.data);
+}
+
+/*
  * vacuum_open_relation
  *
  * This routine is used for attempting to open and lock a relation which
@@ -856,7 +887,8 @@ vacuum_open_relation(Oid relid, RangeVar *relation, uint32 options,
 			ereport(elevel,
 					(errcode(ERRCODE_LOCK_NOT_AVAILABLE),
 					 errmsg("skipping vacuum of \"%s\" --- lock not available",
-							relation->relname)));
+							relation->relname),
+					 errdetail_lock_blockers(relid, lmode)));
 		else
 			ereport(elevel,
 					(errcode(ERRCODE_UNDEFINED_TABLE),
@@ -877,7 +909,8 @@ vacuum_open_relation(Oid relid, RangeVar *relation, uint32 options,
 			ereport(elevel,
 					(errcode(ERRCODE_LOCK_NOT_AVAILABLE),
 					 errmsg("skipping analyze of \"%s\" --- lock not available",
-							relation->relname)));
+							relation->relname),
+					 errdetail_lock_blockers(relid, lmode)));
 		else
 			ereport(elevel,
 					(errcode(ERRCODE_UNDEFINED_TABLE),

@@ -409,6 +409,9 @@ extern bool LockHasWaiters(const LOCKTAG *locktag,
 						   LOCKMODE lockmode, bool sessionLock);
 extern VirtualTransactionId *GetLockConflicts(const LOCKTAG *locktag,
 											  LOCKMODE lockmode, int *countp);
+extern int	GetLockBlockers(const LOCKTAG *locktag, LOCKMODE lockmode,
+							struct StringInfoData *holders,
+							struct StringInfoData *waiters);
 extern void AtPrepare_Locks(void);
 extern void PostPrepare_Locks(FullTransactionId fxid);
 extern bool LockCheckConflicts(LockMethod lockMethodTable,

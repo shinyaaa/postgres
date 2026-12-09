@@ -3301,6 +3301,67 @@ GetLockConflicts(const LOCKTAG *locktag, LOCKMODE lockmode, int *countp)
 }
 
 /*
+ * GetLockBlockers
+ *		Report the processes that prevent us from acquiring a lock.
+ *
+ * Append to holders and waiters the PIDs of processes holding, or waiting
+ * for, the lock in a mode that conflicts with lockmode, and return the number
+ * of holders.  This is meant for reporting why a conditional lock acquisition
+ * has failed, so the result is only advisory.  Fast-path locks need not be
+ * examined, because a request for a lock mode that conflicts with them
+ * transfers them to the main lock table first.
+ */
+int
+GetLockBlockers(const LOCKTAG *locktag, LOCKMODE lockmode,
+				struct StringInfoData *holders,
+				struct StringInfoData *waiters)
+{
+	LOCKMASK	conflictMask;
+	uint32		hashcode;
+	LWLock	   *partitionLock;
+	LOCK	   *lock;
+	int			nholders = 0;
+
+	conflictMask =
+		LockMethods[locktag->locktag_lockmethodid]->conflictTab[lockmode];
+	hashcode = LockTagHashCode(locktag);
+	partitionLock = LockHashPartitionLock(hashcode);
+
+	LWLockAcquire(partitionLock, LW_SHARED);
+
+	lock = (LOCK *) hash_search_with_hash_value(LockMethodLockHash, locktag,
+												hashcode, HASH_FIND, NULL);
+	if (lock != NULL)
+	{
+		dlist_iter	iter;
+
+		dlist_foreach(iter, &lock->procLocks)
+		{
+			PROCLOCK   *proclock = dlist_container(PROCLOCK, lockLink, iter.cur);
+			PGPROC	   *proc = proclock->tag.myProc;
+
+			if (proc == MyProc)
+				continue;
+
+			if (proclock->holdMask & conflictMask)
+			{
+				appendStringInfo(holders, "%s%d", holders->len > 0 ? ", " : "",
+								 proc->pid);
+				nholders++;
+			}
+			if (proc->waitProcLock == proclock &&
+				(LOCKBIT_ON(proc->waitLockMode) & conflictMask))
+				appendStringInfo(waiters, "%s%d", waiters->len > 0 ? ", " : "",
+								 proc->pid);
+		}
+	}
+
+	LWLockRelease(partitionLock);
+
+	return nholders;
+}
+
+/*
  * Find a lock in the shared lock table and release it.  It is the caller's
  * responsibility to verify that this is a sane thing to do.  (For example, it
  * would be bad to release a lock here if there might still be a LOCALLOCK
